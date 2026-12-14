@@ -420,7 +420,7 @@ impl FastshMcp {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
                 let measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
-                let ev = metrics::build_run_event(
+                let mut ev = metrics::build_run_event(
                     &client,
                     "run",
                     &args.cmd,
@@ -428,6 +428,9 @@ impl FastshMcp {
                     &out,
                     &measured,
                 );
+                // Sample before returning. rmcp also cancels the request token
+                // after sending a normal response.
+                ev.request_cancelled = ctx.ct.is_cancelled();
                 self.metrics_writer.record(ev);
                 if out.exit_code != 0 {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
@@ -462,7 +465,7 @@ impl FastshMcp {
                     sent_bytes: msg.len(),
                     spilled: false,
                 };
-                let ev = metrics::build_run_event(
+                let mut ev = metrics::build_run_event(
                     &client,
                     "run",
                     &args.cmd,
@@ -470,6 +473,7 @@ impl FastshMcp {
                     &err_out,
                     &measured,
                 );
+                ev.request_cancelled = ctx.ct.is_cancelled();
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
@@ -531,7 +535,8 @@ impl FastshMcp {
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
-        let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
+        let mut ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
+        ev.request_cancelled = ctx.ct.is_cancelled();
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().all(|r| match r {
@@ -558,7 +563,7 @@ impl FastshMcp {
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = format!("session request cancelled\n[{elapsed_ms}ms · error]");
-            let ev = metrics::build_session_event(
+            let mut ev = metrics::build_session_event(
                 &client,
                 &action_name,
                 action_cwd.as_deref(),
@@ -566,6 +571,7 @@ impl FastshMcp {
                 msg.len() as u64,
                 true,
             );
+            ev.request_cancelled = ctx.ct.is_cancelled();
             self.metrics_writer.record(ev);
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
@@ -652,7 +658,7 @@ impl FastshMcp {
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         match res {
             Ok(Ok(text)) => {
-                let ev = metrics::build_session_event(
+                let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
                     action_cwd.as_deref(),
@@ -660,12 +666,13 @@ impl FastshMcp {
                     text.len() as u64,
                     false,
                 );
+                ev.request_cancelled = ctx.ct.is_cancelled();
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(Err(err)) => {
                 let msg = format!("{err}\n[{elapsed_ms}ms · error]");
-                let ev = metrics::build_session_event(
+                let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
                     action_cwd.as_deref(),
@@ -673,12 +680,13 @@ impl FastshMcp {
                     msg.len() as u64,
                     true,
                 );
+                ev.request_cancelled = ctx.ct.is_cancelled();
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
             Err(e) => {
                 let msg = format!("session task error: {e}\n[{elapsed_ms}ms · error]");
-                let ev = metrics::build_session_event(
+                let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
                     action_cwd.as_deref(),
@@ -686,6 +694,7 @@ impl FastshMcp {
                     msg.len() as u64,
                     true,
                 );
+                ev.request_cancelled = ctx.ct.is_cancelled();
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
@@ -1216,6 +1225,49 @@ mod tests {
         assert!(resolve_cli_root_from_env(None, Err(std::env::VarError::NotPresent))
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_metrics_separate_request_cancellation_from_deadlines() {
+        use tokio::io::AsyncWriteExt;
+        let path = std::env::temp_dir().join(format!("fastsh_cancel_{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mcp = FastshMcp::with_metrics_path(None, path.clone());
+        let writer = mcp.metrics_writer();
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+        for message in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 10"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 1","timeout_ms":0}}}"#,
+        ] {
+            client_io.write_all(message.as_bytes()).await.unwrap();
+            client_io.write_all(b"\n").await.unwrap();
+        }
+        // rmcp suppresses replies to cancelled calls. Keep the transport open
+        // until both records are written so EOF cannot trigger cancellation.
+        let records = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let records = metrics::read_events_from_path(&path);
+                if records.len() >= 2 {
+                    break records;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        drop(client_io);
+        server.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("jsonl.lock"));
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|e| e.request_cancelled && e.timed_out == 0));
+        assert!(records.iter().any(|e| !e.request_cancelled && e.timed_out == 1));
     }
 
     #[tokio::test]

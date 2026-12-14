@@ -70,6 +70,10 @@ pub struct MetricEvent {
     pub external: u32,
     pub failed: u32,
     pub timed_out: u32,
+    /// MCP request token cancelled before the handler completed. Independent
+    /// of per-job timeouts and exit statuses, including in mixed batches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_cancelled: bool,
     pub reaped: u32,
     pub dag: bool,
     pub web_hits: u32,
@@ -1162,6 +1166,8 @@ struct MetricEventShape<'a> {
     external: u32,
     failed: u32,
     timed_out: u32,
+    #[serde(default)]
+    request_cancelled: bool,
     reaped: u32,
     dag: bool,
     web_hits: u32,
@@ -2724,6 +2730,7 @@ pub fn build_run_event(
         external: u32::from(out.used_external),
         failed: u32::from(is_command_failure(cmd, out)),
         timed_out: u32::from(out.timed_out),
+        request_cancelled: false,
         reaped: out.reaped_helpers as u32,
         dag: false,
         web_hits,
@@ -2845,6 +2852,7 @@ pub fn build_batch_event(
         external,
         failed,
         timed_out,
+        request_cancelled: false,
         reaped,
         dag,
         web_hits,
@@ -2892,6 +2900,7 @@ pub fn build_session_event(
         external: 0,
         failed: u32::from(failed),
         timed_out: 0,
+        request_cancelled: false,
         reaped: 0,
         dag: false,
         web_hits: 0,
@@ -5899,6 +5908,7 @@ mod tests {
             external: 0,
             failed: 0,
             timed_out: 0,
+            request_cancelled: false,
             reaped: 0,
             dag: false,
             web_hits: 0,
@@ -6082,6 +6092,9 @@ mod tests {
             }),
             variant(&|m| {
                 m.insert("slowest_op".into(), serde_json::json!(null));
+            }),
+            variant(&|m| {
+                m.insert("request_cancelled".into(), serde_json::json!("bogus"));
             }),
             variant(&|m| {
                 m.insert("unknown_future_field".into(), serde_json::json!({ "x": 1 }));
