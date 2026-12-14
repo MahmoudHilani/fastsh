@@ -149,7 +149,7 @@ impl RunOutput {
             }
         }
         if self.timed_out {
-            parts.push("timed out".to_string());
+            parts.push("fastsh timed out · for long MCP jobs use session start/read".to_string());
         } else if self.exit_code != 0 {
             parts.push(format!("exit {}", self.exit_code));
         }
@@ -1915,6 +1915,8 @@ mod tests {
         let elapsed = t0.elapsed();
         assert_eq!(timed.exit_code, 124, "stderr: {}", timed.stderr);
         assert!(timed.timed_out);
+        assert!(timed.timing_footer().contains("fastsh timed out"));
+        assert!(timed.timing_footer().contains("session start/read"));
         assert!(elapsed < Duration::from_secs(2), "timed out took too long: {elapsed:?}");
 
         let cancel = CancelHandle::new();

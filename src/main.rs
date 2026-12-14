@@ -177,7 +177,7 @@ struct RunArgs {
     cmd: String,
     /// Optional working directory (accepts /f/..., F:/..., or F:\...)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds
+    /// fastsh command timeout in ms. The MCP client can stop waiting sooner.
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
@@ -214,7 +214,7 @@ struct RunBatchArgs {
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working directory for all jobs in this batch
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Default fastsh timeout per job in ms. The MCP client can stop waiting for the batch sooner.
     timeout_ms: Option<u64>,
     /// Maximum concurrent jobs (defaults to CPU count, up to 32)
     max_concurrency: Option<usize>,
@@ -394,7 +394,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
+    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe. Client deadlines are independent of timeout_ms. For long jobs use session start and read.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -476,7 +476,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget. Client deadlines are independent of timeout_ms. For long jobs use session start and read.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -1268,6 +1268,11 @@ mod tests {
         assert!(!raw_tools.contains("\"oneOf\""));
         for tool in tools {
             assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], true);
+            if tool["name"] == "run" || tool["name"] == "run_batch" {
+                let description = tool["description"].as_str().unwrap();
+                assert!(description.contains("Client deadlines"));
+                assert!(description.contains("session start"));
+            }
         }
 
         let run_resp = resps.iter().find(|v| v["id"] == 3).unwrap();

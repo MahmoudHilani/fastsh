@@ -28,6 +28,7 @@
 - `run(cmd, cwd?, timeout_ms?, compact?, max_output_bytes?)`: Single command (`16,384 B` default cap; spills to `%TEMP%\fastsh-out-*.txt`)
 - `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap; optional per-job `reserve_output_bytes`)
 - `session(action: start|read|write|kill, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?)`: Persistent servers/REPLs
+- `timeout_ms` on `run` or a batch job controls fastsh's deadline. An MCP client may stop waiting earlier. Start long commands with `session(action: start, cmd: ...)` and check progress with `session(action: read, id: ...)`. A client timeout alone does not establish that the command stopped.
 
 ## Built-Ins & Env Vars
 
